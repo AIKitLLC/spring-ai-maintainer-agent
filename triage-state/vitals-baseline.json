@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0",
+  "project": "spring-ai",
+  "composite_score": 82.1,
+  "kv_prefix_cache_hit_rate_pct": 22.0,
+  "ci_cache_hit_rate_pct": 75.0,
+  "vitals": {
+    "V05": 22.0,
+    "V12": 75.0,
+    "V17": 100.0,
+    "V18": 100.0
+  },
+  "note": "Pre-Wave-5 baseline before immutable static prefix, read dedup, DeepSeek user_id affinity, and rulite-mcp cache-miss fix."
+}

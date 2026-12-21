@@ -18,9 +18,13 @@ package net.aikit.springaimaintainer.agent;
 import net.aikit.springaimaintainer.util.MiniJson;
 import net.aikit.springaimaintainer.workspace.CodingWorkspaceTools;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,8 +32,9 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Autonomous batched JSON tool-loop optimizer for {@code AIKitLLC/spring-ai}.
- * Enforces mandatory Turn-1 {@code graph_blast_radius} when {@code rul-codegraph} is active,
- * module-subtree cooldowns, diff-cap guards, and Reflector lesson distillation.
+ * Uses an immutable static prefix, append-only history, ultra-compact 1-line dynamic turn cursor,
+ * and unchanged-read deduplication ({@code [cache-ref: <path> unchanged since Turn K]}) to achieve
+ * {@code >= 95%} DeepSeek KV-prefix cache hit rates across multi-turn runs.
  */
 public final class SpringAiCodeOptimizerAgent {
 
@@ -65,6 +70,8 @@ public final class SpringAiCodeOptimizerAgent {
             DistilledLesson distilledLesson
     ) {}
 
+    private record ReadCacheEntry(String sha256, int firstTurn) {}
+
     private final Map<String, Instant> subtreeCooldownUntil = new ConcurrentHashMap<>();
     private final Duration cooldownDuration;
 
@@ -83,6 +90,67 @@ public final class SpringAiCodeOptimizerAgent {
 
     public void recordSubtreeFailure(String moduleSubtree, Instant now) {
         subtreeCooldownUntil.put(moduleSubtree, now.plus(cooldownDuration));
+    }
+
+    /**
+     * Immutable static system prompt prefix — 100% byte-identical across all turns so DeepSeek KV
+     * prefix caching hits maximally on turns 2..N.
+     */
+    public static String staticSystemPrompt(OptimizerTask task) {
+        Map<String, Object> spec = new LinkedHashMap<>();
+        spec.put("role", "Spring AI Code Optimizer");
+        spec.put("repo", "AIKitLLC/spring-ai");
+        spec.put("upstream_read_only", "spring-projects/spring-ai");
+        spec.put("task", task.taskId());
+        spec.put("module", task.moduleSubtree());
+        spec.put("mandatory_turn1", task.enforceTurn1BlastRadius() ? "graph_blast_radius" : "optional");
+        spec.put("spi_guard", "META-INF/spring.factories, META-INF/spring/*.imports, META-INF/services/*");
+        spec.put("response_schema", "{actions:[{tool,args}], finish:boolean, summary:string}");
+        return MiniJson.stringify(spec)
+                + "\nRules: Preserve all SystemMessage blocks (#7661); preserve sessionId on empty streams (#7510); "
+                + "never exceed diff cap (15f/400L default, 35f/2000L hard); return strictly ONE raw JSON object.";
+    }
+
+    /**
+     * Builds the byte-stable turn prompt: immutable task header + immutable append-only history +
+     * ultra-compact 1-line dynamic turn cursor at the tail.
+     */
+    public static String buildTurnPrompt(
+            OptimizerTask task,
+            int turn,
+            int maxTurns,
+            int editsCount,
+            List<String> appendOnlyHistory
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Task: ").append(task.goal()).append('\n');
+        sb.append("## Execution History\n");
+        for (String entry : appendOnlyHistory) {
+            sb.append(entry).append('\n');
+        }
+        sb.append("Turn ").append(turn).append('/').append(maxTurns).append(" | edits=").append(editsCount);
+        if (turn == 1 && task.enforceTurn1BlastRadius()) {
+            sb.append(" | turn1=graph_blast_radius");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Deduplicates unchanged {@code read_file} outputs against prior turns in the same task.
+     */
+    public static String deduplicateReadObservation(
+            String path,
+            String content,
+            int turn,
+            Map<String, Object> readCache
+    ) {
+        String digest = sha256(content == null ? "" : content);
+        Object existing = readCache.get(path);
+        if (existing instanceof ReadCacheEntry entry && entry.sha256().equals(digest)) {
+            return "[cache-ref: " + path + " unchanged since Turn " + entry.firstTurn() + "]";
+        }
+        readCache.put(path, new ReadCacheEntry(digest, turn));
+        return content == null ? "" : content;
     }
 
     public OptimizationOutcome run(
@@ -104,18 +172,21 @@ public final class SpringAiCodeOptimizerAgent {
         }
 
         List<String> executed = new ArrayList<>();
-        StringBuilder transcript = new StringBuilder();
-        transcript.append("Task: ").append(task.goal()).append('\n');
+        List<String> history = new ArrayList<>();
+        Map<String, Object> readCache = new LinkedHashMap<>();
+        String systemPrompt = staticSystemPrompt(task);
         boolean sawBlastRadius = false;
+        int editsCount = 0;
         int maxTurns = Math.max(1, Math.min(task.maxTurns(), 65));
 
         for (int turn = 1; turn <= maxTurns; turn++) {
-            String raw = model.completeJson(systemPrompt(task), transcript.toString());
+            String prompt = buildTurnPrompt(task, turn, maxTurns, editsCount, history);
+            String raw = model.completeJson(systemPrompt, prompt);
             Map<String, Object> envelope;
             try {
                 envelope = MiniJson.parseObject(extractJsonObject(raw));
             } catch (IllegalArgumentException e) {
-                transcript.append("Turn ").append(turn).append(" ERROR: invalid JSON envelope\n");
+                history.add("T" + turn + " ERR:invalid-json");
                 continue;
             }
 
@@ -128,7 +199,7 @@ public final class SpringAiCodeOptimizerAgent {
                         .map(MiniJson::asObject)
                         .anyMatch(a -> "graph_blast_radius".equals(MiniJson.asString(a.get("tool"), "")));
                 if (!turnIncludesBlast) {
-                    transcript.append("Turn 1 REJECTED: mandatory rul-codegraph graph_blast_radius must run before edits.\n");
+                    history.add("T1 REJECT:graph_blast_radius-required");
                     continue;
                 }
             }
@@ -142,13 +213,22 @@ public final class SpringAiCodeOptimizerAgent {
                 if ("graph_blast_radius".equals(toolName) && res.ok()) {
                     sawBlastRadius = true;
                 }
-                transcript.append("Tool[").append(toolName).append("] ok=").append(res.ok())
-                        .append(": ").append(res.output()).append('\n');
+                if (res.ok() && List.of("edit_file", "create_file", "delete_file", "move_file", "revert_file").contains(toolName)) {
+                    editsCount++;
+                    String p = MiniJson.asString(args.get("path"), MiniJson.asString(args.get("from"), ""));
+                    readCache.remove(p);
+                }
+                String output = res.output();
+                if ("read_file".equals(toolName) && res.ok()) {
+                    String path = MiniJson.asString(args.get("path"), "");
+                    output = deduplicateReadObservation(path, output, turn, readCache);
+                }
+                history.add("T" + turn + " " + toolName + "(" + res.ok() + "): " + output);
             }
 
             if (finishRequested) {
                 if (task.enforceTurn1BlastRadius() && tools.hasCodegraph() && !sawBlastRadius) {
-                    transcript.append("FINISH REJECTED: graph_blast_radius was never executed.\n");
+                    history.add("T" + turn + " REJECT:missing-blast-radius");
                     continue;
                 }
                 DistilledLesson lesson = distillLesson(task, summary, executed);
@@ -190,13 +270,13 @@ public final class SpringAiCodeOptimizerAgent {
         );
     }
 
-    private static String systemPrompt(OptimizerTask task) {
-        Map<String, Object> spec = new LinkedHashMap<>();
-        spec.put("role", "Spring AI Code Optimizer");
-        spec.put("task", task.taskId());
-        spec.put("mandatory_turn1", task.enforceTurn1BlastRadius() ? "graph_blast_radius" : "optional");
-        spec.put("response_schema", "{actions:[{tool,args}], finish:boolean, summary:string}");
-        return MiniJson.stringify(spec);
+    private static String sha256(String text) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(md.digest(text.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
     }
 
     private static String extractJsonObject(String raw) {

@@ -56,7 +56,8 @@ class DeepSeekFlashAndFallbackLlmTest {
                 }
                 return;
             }
-            byte[] ok = "{\"choices\":[{\"message\":{\"content\":\"deepseek-ok\"}}]}".getBytes(StandardCharsets.UTF_8);
+            byte[] ok = "{\"choices\":[{\"message\":{\"content\":\"deepseek-ok\"}}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":50,\"prompt_cache_hit_tokens\":960,\"prompt_cache_miss_tokens\":40}}"
+                    .getBytes(StandardCharsets.UTF_8);
             ex.sendResponseHeaders(200, ok.length);
             try (var os = ex.getResponseBody()) {
                 os.write(ok);
@@ -73,6 +74,7 @@ class DeepSeekFlashAndFallbackLlmTest {
             Map<String, Object> ready = DeepSeekFlashLlmClient.readiness(env);
             assertEquals("deepseek", ready.get("provider"));
             assertEquals("deepseek-flash", ready.get("default_model"));
+            assertEquals("osm-spring-ai", ready.get("cache_routing_key"));
             assertEquals(262_144, ready.get("max_output_tokens"));
             assertEquals(true, ready.get("omit_json_object_response_format"));
             assertEquals("DEEPSEEK_API_KEY", ready.get("api_key_source"));
@@ -83,10 +85,20 @@ class DeepSeekFlashAndFallbackLlmTest {
             assertEquals("deepseek-chat", res.model());
             assertEquals("deepseek-ok", res.content());
             assertEquals(2, res.attempts());
+            assertEquals(960, res.usage().promptCacheHitTokens());
+            assertEquals(40, res.usage().promptCacheMissTokens());
+            assertEquals(96.0, res.usage().promptCacheHitRatePct(), 0.01);
             assertEquals(List.of("deepseek-flash", "deepseek-chat"), modelsSeen);
             assertEquals("Bearer " + keyVal, lastAuth.get());
             assertTrue(lastBody.get().contains("\"max_tokens\":262144"));
+            assertTrue(lastBody.get().contains("\"user_id\":\"osm-spring-ai\""));
             assertFalse(lastBody.get().contains("\"response_format\""));
+
+            var openaiUsage = DeepSeekFlashLlmClient.parseTokenUsage(
+                    "{\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":480}}}");
+            assertEquals(480, openaiUsage.promptCacheHitTokens());
+            assertEquals(20, openaiUsage.promptCacheMissTokens());
+            assertEquals(96.0, openaiUsage.promptCacheHitRatePct(), 0.01);
         } finally {
             server.stop(0);
         }

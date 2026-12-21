@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "project": "spring-ai",
+  "composite_score": 97.05,
+  "kv_prefix_cache_hit_rate_pct": 97.56,
+  "ci_cache_hit_rate_pct": 100.0,
+  "axes": {
+    "ARCH": 96.25,
+    "GOALS": 94.67,
+    "SKY": 98.54,
+    "GATES": 96.67,
+    "RULES": 100.0,
+    "SEC": 100.0,
+    "WHY": 95.0
+  },
+  "levels": {
+    "L1_ARCHITECTURE": 96.25,
+    "L2_EXECUTION_LLM": 96.21,
+    "L3_CICD_CACHE": 98.0,
+    "L4_SAFETY_LEARNING": 97.5
+  },
+  "vitals": {
+    "V01": 100.0,
+    "V02": 95.0,
+    "V03": 90.0,
+    "V04": 100.0,
+    "V05": 97.56,
+    "V06": 92.0,
+    "V07": 100.0,
+    "V08": 92.0,
+    "V09": 100.0,
+    "V10": 100.0,
+    "V11": 100.0,
+    "V12": 100.0,
+    "V13": 90.0,
+    "V14": 100.0,
+    "V15": 95.0,
+    "V16": 100.0,
+    "V17": 100.0,
+    "V18": 100.0,
+    "V19": 95.0,
+    "V20": 90.0
+  },
+  "timestamp": "2026-12-21T20:01:56.245972641Z"
+}
