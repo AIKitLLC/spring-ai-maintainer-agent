@@ -12,7 +12,7 @@ Hard invariants for agents working in this repository.
 
 ## Architecture & Runtime Invariants
 
-- **Default LLM (`MetaMuseLlmClient`):** Meta Model API (`muse-ember-1.1` -> `muse-ember-1.0`) on `https://api.meta.ai/v1/chat/completions`, bearer key from `META_API_KEY` (alias `MODEL_API_KEY`), `OSM_META_MODELS` chain, `max_tokens: 262144`, strictly omitting `response_format: json_object`. Fallbacks: `openrouter`, `gemini`.
+- **Default LLM (`DeepSeekFlashLlmClient`):** DeepSeek Flash (`deepseek-flash`) on `https://api.deepseek.com/v1/chat/completions`, bearer key from `DEEPSEEK_API_KEY`, overrides `OSM_DEEPSEEK_MODELS`/`OSM_DEEPSEEK_MODEL`/`DEEPSEEK_MODEL`, `max_tokens: 262144`, strictly omitting `response_format: json_object`. Fallbacks: `openrouter`, `gemini`.
 - **Mandatory Turn-1 `rul-codegraph` MCP:** When `~/.local/bin/rulite-mcp` is active, call `graph_blast_radius` (`lang: "jvm"`, `k=5`, `hops=1`) and `graph_lookup` before editing.
 - **Workspace Safety (`CodingWorkspaceTools` + `MetaInfSpiGuard`):** Path-jailed to target worktree; `git status --porcelain -uall` counts files inside newly created untracked subdirectories; `MetaInfSpiGuard` blocks deleting/moving classes registered in `META-INF/spring.factories`, `META-INF/spring/*.imports`, or `META-INF/services/*`; diff cap `15 files / 400 lines` default (`35 / 2000` hard cap).
 - **12 Vital + 2 Extended + 2 Custom Gates:** See `maintainer.yaml` and `.github/PULL_REQUEST_TEMPLATE.md`.

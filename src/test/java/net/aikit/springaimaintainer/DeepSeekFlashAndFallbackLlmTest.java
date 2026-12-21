@@ -16,8 +16,8 @@
 package net.aikit.springaimaintainer;
 
 import com.sun.net.httpserver.HttpServer;
+import net.aikit.springaimaintainer.llm.DeepSeekFlashLlmClient;
 import net.aikit.springaimaintainer.llm.FreeLlmClient;
-import net.aikit.springaimaintainer.llm.MetaMuseLlmClient;
 import net.aikit.springaimaintainer.util.MiniJson;
 import org.junit.jupiter.api.Test;
 
@@ -34,10 +34,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class MetaMuseAndFallbackLlmTest {
+class DeepSeekFlashAndFallbackLlmTest {
 
     @Test
-    void metaMuseWirePayloadAliasAndFallbackChain() throws Exception {
+    void deepSeekFlashWirePayloadAndModelOverrideChain() throws Exception {
         List<String> modelsSeen = Collections.synchronizedList(new ArrayList<>());
         AtomicReference<String> lastAuth = new AtomicReference<>("");
         AtomicReference<String> lastBody = new AtomicReference<>("");
@@ -48,7 +48,7 @@ class MetaMuseAndFallbackLlmTest {
             lastBody.set(body);
             String model = MiniJson.asString(MiniJson.parseObject(body).get("model"), "");
             modelsSeen.add(model);
-            if ("muse-ember-1.1".equals(model)) {
+            if ("deepseek-flash".equals(model)) {
                 byte[] err = "{\"error\":\"cold\"}".getBytes(StandardCharsets.UTF_8);
                 ex.sendResponseHeaders(503, err.length);
                 try (var os = ex.getResponseBody()) {
@@ -56,7 +56,7 @@ class MetaMuseAndFallbackLlmTest {
                 }
                 return;
             }
-            byte[] ok = "{\"choices\":[{\"message\":{\"content\":\"meta-ok\"}}]}".getBytes(StandardCharsets.UTF_8);
+            byte[] ok = "{\"choices\":[{\"message\":{\"content\":\"deepseek-ok\"}}]}".getBytes(StandardCharsets.UTF_8);
             ex.sendResponseHeaders(200, ok.length);
             try (var os = ex.getResponseBody()) {
                 os.write(ok);
@@ -64,27 +64,27 @@ class MetaMuseAndFallbackLlmTest {
         });
         server.start();
         try {
-            String aliasVal = "meta-alias" + "-fixture";
+            String keyVal = "ds-unit" + "-fixture";
             Map<String, String> env = Map.of(
-                    "MODEL_API_KEY", aliasVal,
-                    "OSM_META_MODELS", "muse-ember-1.1,muse-ember-1.0",
-                    "OSM_META_BASE_URL", "http://127.0.0.1:" + server.getAddress().getPort() + "/v1"
+                    "DEEPSEEK_API_KEY", keyVal,
+                    "OSM_DEEPSEEK_MODELS", "deepseek-flash,deepseek-chat",
+                    "OSM_DEEPSEEK_BASE_URL", "http://127.0.0.1:" + server.getAddress().getPort() + "/v1"
             );
-            Map<String, Object> ready = MetaMuseLlmClient.readiness(env);
-            assertEquals("meta-model-api", ready.get("provider"));
-            assertEquals("muse-ember-1.1", ready.get("default_model"));
+            Map<String, Object> ready = DeepSeekFlashLlmClient.readiness(env);
+            assertEquals("deepseek", ready.get("provider"));
+            assertEquals("deepseek-flash", ready.get("default_model"));
             assertEquals(262_144, ready.get("max_output_tokens"));
             assertEquals(true, ready.get("omit_json_object_response_format"));
-            assertEquals("MODEL_API_KEY", ready.get("api_key_source"));
-            assertFalse(MiniJson.stringify(ready).contains(aliasVal));
+            assertEquals("DEEPSEEK_API_KEY", ready.get("api_key_source"));
+            assertFalse(MiniJson.stringify(ready).contains(keyVal));
 
-            var res = MetaMuseLlmClient.fromEnv(env, Duration.ofSeconds(5)).complete("sys", "usr");
-            assertEquals("meta-model-api", res.provider());
-            assertEquals("muse-ember-1.0", res.model());
-            assertEquals("meta-ok", res.content());
+            var res = DeepSeekFlashLlmClient.fromEnv(env, Duration.ofSeconds(5)).complete("sys", "usr");
+            assertEquals("deepseek", res.provider());
+            assertEquals("deepseek-chat", res.model());
+            assertEquals("deepseek-ok", res.content());
             assertEquals(2, res.attempts());
-            assertEquals(List.of("muse-ember-1.1", "muse-ember-1.0"), modelsSeen);
-            assertEquals("Bearer " + aliasVal, lastAuth.get());
+            assertEquals(List.of("deepseek-flash", "deepseek-chat"), modelsSeen);
+            assertEquals("Bearer " + keyVal, lastAuth.get());
             assertTrue(lastBody.get().contains("\"max_tokens\":262144"));
             assertFalse(lastBody.get().contains("\"response_format\""));
         } finally {
@@ -93,9 +93,9 @@ class MetaMuseAndFallbackLlmTest {
     }
 
     @Test
-    void freeLlmClientOrdersMetaThenOpenRouterThenGeminiAndFallsBack() throws Exception {
+    void freeLlmClientOrdersDeepSeekThenOpenRouterThenGeminiAndFallsBack() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/meta/chat/completions", ex -> {
+        server.createContext("/ds/chat/completions", ex -> {
             byte[] err = "{\"error\":\"down\"}".getBytes(StandardCharsets.UTF_8);
             ex.sendResponseHeaders(503, err.length);
             try (var os = ex.getResponseBody()) {
@@ -114,25 +114,23 @@ class MetaMuseAndFallbackLlmTest {
         try {
             String base = "http://127.0.0.1:" + server.getAddress().getPort();
             Map<String, String> env = Map.of(
-                    "META_API_KEY", "meta" + "-dummy",
+                    "DEEPSEEK_API_KEY", "ds" + "-dummy",
                     "OPENROUTER_API_KEY", "or" + "-dummy",
                     "GEMINI_API_KEY", "gem" + "-dummy",
-                    "OSM_META_BASE_URL", base + "/meta",
+                    "DEEPSEEK_BASE_URL", base + "/ds",
                     "OSM_OPENROUTER_BASE_URL", base + "/or",
                     "OSM_GEMINI_BASE_URL", base + "/gem"
             );
             var eps = FreeLlmClient.resolveEndpoints(env);
-            assertEquals("meta-model-api", eps.get(0).providerName());
-            assertEquals("muse-ember-1.1", eps.get(0).model());
-            assertEquals("meta-model-api", eps.get(1).providerName());
-            assertEquals("muse-ember-1.0", eps.get(1).model());
-            assertEquals("openrouter", eps.get(2).providerName());
-            assertEquals("gemini", eps.get(3).providerName());
+            assertEquals("deepseek", eps.get(0).providerName());
+            assertEquals("deepseek-flash", eps.get(0).model());
+            assertEquals("openrouter", eps.get(1).providerName());
+            assertEquals("gemini", eps.get(2).providerName());
 
             var result = FreeLlmClient.fromEnv(env, Duration.ofSeconds(5)).complete("sys", "usr");
             assertEquals("openrouter", result.provider());
             assertEquals("openrouter-fallback-ok", result.content());
-            assertEquals(3, result.attempts());
+            assertEquals(2, result.attempts());
         } finally {
             server.stop(0);
         }

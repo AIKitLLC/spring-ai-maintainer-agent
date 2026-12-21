@@ -32,23 +32,24 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * Primary OpenAI-compatible client for Meta Model API ({@code muse-ember-1.1} on
- * {@code https://api.meta.ai/v1}). Resolves {@code META_API_KEY} -> {@code MODEL_API_KEY},
- * supports {@code OSM_META_MODELS} chains, sends {@code max_tokens: 262144}, and strictly omits
- * {@code response_format: json_object}.
+ * Primary OpenAI-compatible client for DeepSeek Flash ({@code deepseek-flash} on
+ * {@code https://api.deepseek.com/v1}). Resolves {@code DEEPSEEK_API_KEY}, supports
+ * {@code OSM_DEEPSEEK_MODELS}/{@code OSM_DEEPSEEK_MODEL}/{@code DEEPSEEK_MODEL} overrides,
+ * sends {@code max_tokens: 262144}, and strictly omits {@code response_format: json_object}.
  */
-public final class MetaMuseLlmClient {
+public final class DeepSeekFlashLlmClient {
 
-    public static final String PROVIDER_NAME = "meta-model-api";
-    public static final String DEFAULT_BASE_URL = "https://api.meta.ai/v1";
-    public static final String DEFAULT_MODEL = "muse-ember-1.1";
-    public static final List<String> DEFAULT_MODEL_CHAIN = List.of("muse-ember-1.1", "muse-ember-1.0");
+    public static final String PROVIDER_NAME = "deepseek";
+    public static final String DEFAULT_BASE_URL = "https://api.deepseek.com/v1";
+    public static final String DEFAULT_MODEL = "deepseek-flash";
+    public static final List<String> DEFAULT_MODEL_CHAIN = List.of("deepseek-flash");
     public static final int MAX_OUTPUT_TOKENS = 262_144;
-    public static final String PRIMARY_KEY_ENV = "META_API_KEY";
-    public static final String ALIAS_KEY_ENV = "MODEL_API_KEY";
-    public static final String MODELS_ENV = "OSM_META_MODELS";
-    public static final String SINGLE_MODEL_ENV = "OSM_META_MODEL";
-    public static final String BASE_URL_ENV = "OSM_META_BASE_URL";
+    public static final String API_KEY_ENV = "DEEPSEEK_API_KEY";
+    public static final String MODELS_ENV = "OSM_DEEPSEEK_MODELS";
+    public static final String SINGLE_MODEL_ENV = "OSM_DEEPSEEK_MODEL";
+    public static final String DIRECT_MODEL_ENV = "DEEPSEEK_MODEL";
+    public static final String BASE_URL_ENV = "OSM_DEEPSEEK_BASE_URL";
+    public static final String DIRECT_BASE_URL_ENV = "DEEPSEEK_BASE_URL";
 
     private final String baseUrl;
     private final List<String> modelChain;
@@ -60,7 +61,7 @@ public final class MetaMuseLlmClient {
 
     public record ApiKeyResolution(String sourceEnv, String value) {}
 
-    public MetaMuseLlmClient(String baseUrl, List<String> modelChain, String apiKey, Duration timeout) {
+    public DeepSeekFlashLlmClient(String baseUrl, List<String> modelChain, String apiKey, Duration timeout) {
         if (baseUrl == null || baseUrl.isBlank()) {
             throw new IllegalArgumentException("baseUrl must not be blank");
         }
@@ -74,8 +75,8 @@ public final class MetaMuseLlmClient {
         this.httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
     }
 
-    public static MetaMuseLlmClient fromEnv(Map<String, String> env, Duration timeout) {
-        return new MetaMuseLlmClient(
+    public static DeepSeekFlashLlmClient fromEnv(Map<String, String> env, Duration timeout) {
+        return new DeepSeekFlashLlmClient(
                 resolveBaseUrl(env),
                 resolveModelChain(env),
                 resolveApiKey(env).map(ApiKeyResolution::value).orElse(""),
@@ -85,6 +86,9 @@ public final class MetaMuseLlmClient {
 
     public static String resolveBaseUrl(Map<String, String> env) {
         String custom = nonBlank(env, BASE_URL_ENV);
+        if (custom == null) {
+            custom = nonBlank(env, DIRECT_BASE_URL_ENV);
+        }
         return stripTrailingSlash(custom != null ? custom : DEFAULT_BASE_URL);
     }
 
@@ -92,6 +96,9 @@ public final class MetaMuseLlmClient {
         String raw = nonBlank(env, MODELS_ENV);
         if (raw == null) {
             raw = nonBlank(env, SINGLE_MODEL_ENV);
+        }
+        if (raw == null) {
+            raw = nonBlank(env, DIRECT_MODEL_ENV);
         }
         if (raw == null) {
             return DEFAULT_MODEL_CHAIN;
@@ -105,13 +112,9 @@ public final class MetaMuseLlmClient {
     }
 
     public static Optional<ApiKeyResolution> resolveApiKey(Map<String, String> env) {
-        String primary = nonBlank(env, PRIMARY_KEY_ENV);
-        if (primary != null) {
-            return Optional.of(new ApiKeyResolution(PRIMARY_KEY_ENV, primary));
-        }
-        String alias = nonBlank(env, ALIAS_KEY_ENV);
-        if (alias != null) {
-            return Optional.of(new ApiKeyResolution(ALIAS_KEY_ENV, alias));
+        String key = nonBlank(env, API_KEY_ENV);
+        if (key != null) {
+            return Optional.of(new ApiKeyResolution(API_KEY_ENV, key));
         }
         return Optional.empty();
     }
@@ -148,8 +151,7 @@ public final class MetaMuseLlmClient {
 
     public CompletionResult complete(String systemPrompt, String userPrompt) throws IOException {
         if (apiKey.isEmpty()) {
-            throw new IllegalStateException(
-                    "Missing Meta Model API key: configure " + PRIMARY_KEY_ENV + " or " + ALIAS_KEY_ENV);
+            throw new IllegalStateException("Missing DeepSeek API key: configure " + API_KEY_ENV);
         }
         URI endpoint = URI.create(baseUrl + "/chat/completions");
         IOException lastError = null;
@@ -173,19 +175,19 @@ public final class MetaMuseLlmClient {
                     if (!content.isBlank()) {
                         return new CompletionResult(PROVIDER_NAME, model, content, attempts);
                     }
-                    lastError = new IOException("Meta Model API returned empty content for model " + model);
+                    lastError = new IOException("DeepSeek API returned empty content for model " + model);
                 } else {
-                    lastError = new IOException("Meta Model API HTTP " + status + " for model " + model);
+                    lastError = new IOException("DeepSeek API HTTP " + status + " for model " + model);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                throw new IOException("Meta Model API request interrupted for model " + model, e);
+                throw new IOException("DeepSeek API request interrupted for model " + model, e);
             } catch (IOException e) {
-                lastError = new IOException("Meta Model API transport error for model " + model
+                lastError = new IOException("DeepSeek API transport error for model " + model
                         + ": " + SecretRedactor.excerpt(SecretRedactor.redact(e.getMessage(), apiKey), 180), e);
             }
         }
-        throw lastError != null ? lastError : new IOException("Meta Model API failed with no models attempted");
+        throw lastError != null ? lastError : new IOException("DeepSeek API failed with no models attempted");
     }
 
     static String extractAssistantContent(String responseBody) {

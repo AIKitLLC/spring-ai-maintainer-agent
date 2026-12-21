@@ -22,11 +22,11 @@ on:
         type: string
         required: false
         default: "7661"
-      meta_models:
-        description: "Meta Model API Muse chain (default: muse-ember-1.1 on https://api.meta.ai/v1)"
+      deepseek_models:
+        description: "DeepSeek Flash model override (default: deepseek-flash on https://api.deepseek.com/v1)"
         type: string
         required: false
-        default: "muse-ember-1.1,muse-ember-1.0"
+        default: "deepseek-flash"
       dry_run:
         description: "Dry-run mode (true prevents fork writes)"
         type: boolean
@@ -55,10 +55,15 @@ jobs:
       INPUT_ISSUE_NUMBER: ${{ inputs.issue_number || '7661' }}
       INPUT_DRY_RUN: ${{ inputs.dry_run }}
       INPUT_AUTO_MERGE: ${{ inputs.auto_merge }}
-      OSM_META_MODELS: ${{ inputs.meta_models || 'muse-ember-1.1,muse-ember-1.0' }}
-      OSM_LLM_PROVIDERS: "meta,openrouter,gemini"
-      META_API_KEY: ${{ secrets.META_API_KEY }}
-      MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+      DEEPSEEK_MODEL: ${{ inputs.deepseek_models || 'deepseek-flash' }}
+      OSM_DEEPSEEK_MODELS: ${{ inputs.deepseek_models || 'deepseek-flash' }}
+      OSM_LLM_PROVIDERS: "deepseek,openrouter,gemini"
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      OSM_GITHUB_APP_ID: ${{ secrets.OSM_GITHUB_APP_ID }}
+      OSM_GITHUB_APP_INSTALLATION_ID: ${{ secrets.OSM_GITHUB_APP_INSTALLATION_ID }}
+      OSM_GITHUB_APP_PRIVATE_KEY: ${{ secrets.OSM_GITHUB_APP_PRIVATE_KEY }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout maintainer repository
@@ -255,8 +260,8 @@ jobs:
               "project": "spring-ai",
               "target_path": target,
               "dry_run": os.environ.get("INPUT_DRY_RUN") == "true",
-              "meta_key_configured": bool(os.environ.get("META_API_KEY") or os.environ.get("MODEL_API_KEY")),
-              "meta_models": os.environ.get("OSM_META_MODELS", "muse-ember-1.1,muse-ember-1.0"),
+              "deepseek_key_configured": bool(os.environ.get("DEEPSEEK_API_KEY")),
+              "deepseek_models": os.environ.get("OSM_DEEPSEEK_MODELS", "deepseek-flash"),
               "upstream_automation": False,
           }
           try:

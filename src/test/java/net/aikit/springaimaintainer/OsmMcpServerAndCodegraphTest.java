@@ -69,7 +69,7 @@ class OsmMcpServerAndCodegraphTest {
     void secretRedactorScrubsCredentialEnvVars() {
         Map<String, String> env = new HashMap<>();
         env.put("PATH", "/usr/bin");
-        env.put("META_API_KEY", "val-1");
+        env.put("DEEPSEEK_API_KEY", "val-1");
         env.put("GITHUB_TOKEN", "val-2");
         env.put("DB_PASSWORD", "val-3");
         SecretRedactor.scrubEnvironment(env);

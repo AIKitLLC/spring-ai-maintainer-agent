@@ -16,7 +16,7 @@
 package net.aikit.springaimaintainer;
 
 import net.aikit.springaimaintainer.codegraph.RulCodegraphStdioClient;
-import net.aikit.springaimaintainer.llm.MetaMuseLlmClient;
+import net.aikit.springaimaintainer.llm.DeepSeekFlashLlmClient;
 import net.aikit.springaimaintainer.mcp.OsmMcpServer;
 import net.aikit.springaimaintainer.springai.SpringAiAdvisorDogfoodHarness;
 import net.aikit.springaimaintainer.springai.SpringAiSelfRebuildRunner;
@@ -49,7 +49,7 @@ public final class SpringAiMaintainerMain {
                 out.put("project", "spring-ai");
                 out.put("fork_linked", fork.linked());
                 out.put("fork_class", fork.advisorClassName());
-                out.put("llm_provider", MetaMuseLlmClient.readiness(System.getenv()));
+                out.put("llm_provider", DeepSeekFlashLlmClient.readiness(System.getenv()));
                 out.put("gates", List.of(
                         Map.of("id", g1.gateId(), "passed", g1.passed(), "detail", g1.detail()),
                         Map.of("id", g2.gateId(), "passed", g2.passed(), "detail", g2.detail())

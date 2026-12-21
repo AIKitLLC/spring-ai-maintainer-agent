@@ -31,7 +31,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Ordered LLM fallback port: Priority 1 {@code meta-model-api} ({@code muse-ember-1.1}),
+ * Ordered LLM fallback port: Priority 1 {@code deepseek} ({@code deepseek-flash}),
  * Priority 2 {@code openrouter}, Priority 3 {@code gemini}.
  */
 public final class FreeLlmClient {
@@ -68,15 +68,15 @@ public final class FreeLlmClient {
     public static List<ProviderEndpoint> resolveEndpoints(Map<String, String> env) {
         List<ProviderEndpoint> out = new ArrayList<>();
 
-        MetaMuseLlmClient.resolveApiKey(env).ifPresent(resolved -> {
-            String base = MetaMuseLlmClient.resolveBaseUrl(env);
-            for (String model : MetaMuseLlmClient.resolveModelChain(env)) {
+        DeepSeekFlashLlmClient.resolveApiKey(env).ifPresent(resolved -> {
+            String base = DeepSeekFlashLlmClient.resolveBaseUrl(env);
+            for (String model : DeepSeekFlashLlmClient.resolveModelChain(env)) {
                 out.add(new ProviderEndpoint(
-                        MetaMuseLlmClient.PROVIDER_NAME,
+                        DeepSeekFlashLlmClient.PROVIDER_NAME,
                         base,
                         model,
                         resolved.value(),
-                        MetaMuseLlmClient.MAX_OUTPUT_TOKENS,
+                        DeepSeekFlashLlmClient.MAX_OUTPUT_TOKENS,
                         true
                 ));
             }
@@ -107,9 +107,9 @@ public final class FreeLlmClient {
         return endpoints;
     }
 
-    public MetaMuseLlmClient.CompletionResult complete(String systemPrompt, String userPrompt) throws IOException {
+    public DeepSeekFlashLlmClient.CompletionResult complete(String systemPrompt, String userPrompt) throws IOException {
         if (endpoints.isEmpty()) {
-            throw new IllegalStateException("No LLM provider configured (META_API_KEY/MODEL_API_KEY, OPENROUTER_API_KEY, or GEMINI_API_KEY)");
+            throw new IllegalStateException("No LLM provider configured (DEEPSEEK_API_KEY, OPENROUTER_API_KEY, or GEMINI_API_KEY)");
         }
         IOException lastError = null;
         int attempts = 0;
@@ -123,7 +123,6 @@ public final class FreeLlmClient {
                     Map.of("role", "user", "content", userPrompt == null ? "" : userPrompt)
             ));
             payload.put("max_tokens", ep.maxTokens());
-            // Meta Model API omits response_format strictly; fallback providers accept OpenAI-compatible payloads without forcing it.
             URI endpoint = URI.create(stripTrailingSlash(ep.baseUrl()) + "/chat/completions");
             HttpRequest req = HttpRequest.newBuilder(endpoint)
                     .timeout(timeout)
@@ -134,9 +133,9 @@ public final class FreeLlmClient {
             try {
                 HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
                 if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
-                    String content = MetaMuseLlmClient.extractAssistantContent(resp.body());
+                    String content = DeepSeekFlashLlmClient.extractAssistantContent(resp.body());
                     if (!content.isBlank()) {
-                        return new MetaMuseLlmClient.CompletionResult(ep.providerName(), ep.model(), content, attempts);
+                        return new DeepSeekFlashLlmClient.CompletionResult(ep.providerName(), ep.model(), content, attempts);
                     }
                     lastError = new IOException(ep.providerName() + " returned empty content for " + ep.model());
                 } else {

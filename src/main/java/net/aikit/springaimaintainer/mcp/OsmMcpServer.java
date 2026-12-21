@@ -15,7 +15,7 @@
  */
 package net.aikit.springaimaintainer.mcp;
 
-import net.aikit.springaimaintainer.llm.MetaMuseLlmClient;
+import net.aikit.springaimaintainer.llm.DeepSeekFlashLlmClient;
 import net.aikit.springaimaintainer.springai.SpringAiAdvisorDogfoodHarness;
 import net.aikit.springaimaintainer.springai.SpringAiSelfRebuildRunner;
 import net.aikit.springaimaintainer.util.MiniJson;
@@ -208,7 +208,7 @@ public final class OsmMcpServer {
         out.put("project", "spring-ai");
         out.put("passed", g1.passed() && g2.passed());
         out.put("fork_linked", bridge.linked());
-        out.put("llm_provider", MetaMuseLlmClient.readiness(env));
+        out.put("llm_provider", DeepSeekFlashLlmClient.readiness(env));
         out.put("gates", List.of(
                 Map.of("id", g1.gateId(), "passed", g1.passed(), "detail", g1.detail()),
                 Map.of("id", g2.gateId(), "passed", g2.passed(), "detail", g2.detail())
