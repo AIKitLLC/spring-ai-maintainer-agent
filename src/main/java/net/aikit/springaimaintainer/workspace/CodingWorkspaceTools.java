@@ -46,9 +46,9 @@ import java.util.stream.Stream;
  */
 public final class CodingWorkspaceTools {
 
-    public static final int DEFAULT_MAX_FILES = 15;
-    public static final int DEFAULT_MAX_LINES = 400;
-    public static final int HARD_MAX_FILES = 35;
+    public static final int DEFAULT_MAX_FILES = 50;
+    public static final int DEFAULT_MAX_LINES = 2000;
+    public static final int HARD_MAX_FILES = 100;
     public static final int HARD_MAX_LINES = 2_000;
 
     private static final Set<String> IGNORED_DIRS = Set.of(".git", "target", "node_modules", ".arcade-cache", "out");
