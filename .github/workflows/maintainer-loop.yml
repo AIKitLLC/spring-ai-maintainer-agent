@@ -1,0 +1,84 @@
+name: Spring AI Maintainer Loop
+
+# Manual dispatch ONLY — zero cron/schedule triggers.
+# Never writes to upstream spring-projects/spring-ai (upstream_automation: false).
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Maintainer mode"
+        type: choice
+        required: true
+        default: "selfcheck"
+        options:
+          - selfcheck
+          - detect-drift
+          - rebuild-and-rerun
+          - codegraph-scan
+      meta_models:
+        description: "Meta Model API Muse chain (default: muse-ember-1.1 on https://api.meta.ai/v1)"
+        type: string
+        required: false
+        default: "muse-ember-1.1,muse-ember-1.0"
+      dry_run:
+        description: "Dry-run mode (true prevents fork writes)"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: read
+
+jobs:
+  run-maintainer:
+    name: Spring AI dogfood maintainer
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      INPUT_MODE: ${{ inputs.mode }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
+      OSM_META_MODELS: ${{ inputs.meta_models || 'muse-ember-1.1,muse-ember-1.0' }}
+      OSM_LLM_PROVIDERS: "meta,openrouter,gemini"
+      META_API_KEY: ${{ secrets.META_API_KEY }}
+      MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: pom.xml
+      - name: Compile maintainer
+        run: mvn -B -ntp -T 1C -s .mvn/public-maven-settings.xml test-compile
+      - name: Run maintainer mode
+        run: |
+          set -euo pipefail
+          case "${INPUT_MODE}" in
+            selfcheck)
+              java -cp target/classes net.aikit.springaimaintainer.SpringAiMaintainerMain --selfcheck
+              ;;
+            detect-drift)
+              java -cp target/classes net.aikit.springaimaintainer.SpringAiMaintainerMain --detect-drift
+              ;;
+            rebuild-and-rerun)
+              if [ "${INPUT_DRY_RUN}" = "true" ]; then
+                DRY_RUN=1 bash scripts/install-fork-spring-ai.sh
+                java -cp target/classes net.aikit.springaimaintainer.SpringAiMaintainerMain --selfcheck
+              else
+                bash scripts/install-fork-spring-ai.sh
+                java -cp target/classes net.aikit.springaimaintainer.SpringAiMaintainerMain --rebuild-and-rerun
+              fi
+              ;;
+            codegraph-scan)
+              java -cp target/classes net.aikit.springaimaintainer.SpringAiMaintainerMain --codegraph-scan src/main/java
+              ;;
+            *)
+              echo "Unsupported mode: ${INPUT_MODE}" >&2
+              exit 2
+              ;;
+          esac
