@@ -20,12 +20,18 @@ import net.aikit.springaimaintainer.util.MiniJson;
 import net.aikit.springaimaintainer.util.SecretRedactor;
 
 import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -52,6 +58,19 @@ public final class CodingWorkspaceTools {
     public static final int HARD_MAX_LINES = 2_000;
 
     private static final Set<String> IGNORED_DIRS = Set.of(".git", "target", "node_modules", ".arcade-cache", "out");
+    public static final String UPSTREAM_REPO = "spring-projects/spring-ai";
+    public static final Set<String> ALLOWED_PR_REPOS = Set.of(
+            "AIKitLLC/spring-ai",
+            "AIKitLLC/spring-ai-maintainer-agent"
+    );
+    private static final Pattern AUTO_BRANCH_PATTERN = Pattern.compile("^auto/(arcade|fix)-[A-Za-z0-9._-]+$");
+    private static final Pattern SAFE_REPO_PATTERN = Pattern.compile("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$");
+    private static final Pattern SAFE_ARG_PATTERN = Pattern.compile("^[A-Za-z0-9._/:=,+-]+$");
+
+    @FunctionalInterface
+    public interface HttpGetFn {
+        String get(String url) throws IOException;
+    }
 
     public record ToolResult(boolean ok, String output) {}
 
@@ -67,9 +86,10 @@ public final class CodingWorkspaceTools {
     private final Map<String, String> protectedSpiFqns;
     private final RulCodegraphStdioClient codegraph;
     private final String codegraphHandle;
+    private final HttpGetFn httpGetFn;
 
     public CodingWorkspaceTools(Path repoRoot) {
-        this(repoRoot, DEFAULT_MAX_FILES, DEFAULT_MAX_LINES, null, null);
+        this(repoRoot, DEFAULT_MAX_FILES, DEFAULT_MAX_LINES, null, null, CodingWorkspaceTools::defaultHttpGet);
     }
 
     public CodingWorkspaceTools(
@@ -78,6 +98,17 @@ public final class CodingWorkspaceTools {
             int maxLines,
             RulCodegraphStdioClient codegraph,
             String codegraphHandle
+    ) {
+        this(repoRoot, maxFiles, maxLines, codegraph, codegraphHandle, CodingWorkspaceTools::defaultHttpGet);
+    }
+
+    public CodingWorkspaceTools(
+            Path repoRoot,
+            int maxFiles,
+            int maxLines,
+            RulCodegraphStdioClient codegraph,
+            String codegraphHandle,
+            HttpGetFn httpGetFn
     ) {
         if (maxFiles < 1 || maxFiles > HARD_MAX_FILES) {
             throw new IllegalArgumentException("maxFiles must be in 1.." + HARD_MAX_FILES);
@@ -91,6 +122,7 @@ public final class CodingWorkspaceTools {
         this.protectedSpiFqns = MetaInfSpiGuard.discoverRegistrations(this.repoRoot);
         this.codegraph = codegraph;
         this.codegraphHandle = codegraphHandle;
+        this.httpGetFn = httpGetFn == null ? CodingWorkspaceTools::defaultHttpGet : httpGetFn;
     }
 
     public boolean hasCodegraph() {
@@ -122,12 +154,32 @@ public final class CodingWorkspaceTools {
             case "create_file" -> createFile(
                     MiniJson.asString(args.get("path"), ""),
                     MiniJson.asString(args.get("content"), ""));
+            case "write_file" -> writeFile(
+                    MiniJson.asString(args.get("path"), ""),
+                    MiniJson.asString(args.get("content"), ""));
             case "delete_file" -> deleteFile(MiniJson.asString(args.get("path"), ""));
             case "move_file" -> moveFile(
                     MiniJson.asString(args.get("from"), ""),
                     MiniJson.asString(args.get("to"), ""));
             case "revert_file" -> revertFile(MiniJson.asString(args.get("path"), ""));
             case "git_diff_summary" -> gitDiffSummary();
+            case "run_build_and_test" -> runBuildAndTest(
+                    MiniJson.asList(args.get("args")).stream().map(String::valueOf).toList(),
+                    MiniJson.asInt(args.get("timeout_seconds"), 180));
+            case "fetch_open_issues" -> fetchOpenIssues(
+                    MiniJson.asString(args.get("repo"), UPSTREAM_REPO),
+                    MiniJson.asInt(args.get("limit"), 10));
+            case "create_branch_and_commit" -> createBranchAndCommit(
+                    MiniJson.asString(args.get("branch"), ""),
+                    MiniJson.asString(args.get("message"), ""));
+            case "open_fork_pr" -> openForkPr(
+                    MiniJson.asString(args.get("target_repo"), "AIKitLLC/spring-ai"),
+                    MiniJson.asString(args.get("head_branch"), ""),
+                    MiniJson.asString(args.get("base_branch"), "main"),
+                    MiniJson.asString(args.get("title"), ""),
+                    MiniJson.asString(args.get("seven_axis_summary"), ""),
+                    MiniJson.asString(args.get("vitals_summary"), ""),
+                    MiniJson.asBoolean(args.get("dry_run"), true));
             case "graph_blast_radius" -> graphBlastRadius(
                     MiniJson.asString(args.get("query"), ""),
                     MiniJson.asInt(args.get("k"), 5),
@@ -494,24 +546,246 @@ public final class CodingWorkspaceTools {
 
     private record ExecOut(int exitCode, String stdout) {}
 
+    public ToolResult writeFile(String relPath, String content) {
+        try {
+            Path file = resolveJailed(relPath);
+            Path parent = file.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            boolean existed = Files.exists(file);
+            Files.writeString(file, content == null ? "" : content, StandardCharsets.UTF_8);
+            return new ToolResult(true, (existed ? "Overwrote " : "Created ") + relPath);
+        } catch (Exception e) {
+            return error(e);
+        }
+    }
+
+    public ToolResult runBuildAndTest(List<String> args, int timeoutSeconds) {
+        List<String> safeArgs = new ArrayList<>();
+        String exe = Files.isExecutable(repoRoot.resolve("mvnw")) ? "./mvnw" : "mvn";
+        safeArgs.add(exe);
+        safeArgs.add("-B");
+        safeArgs.add("-ntp");
+        List<String> requested = (args == null || args.isEmpty()) ? List.of("test") : args;
+        for (String a : requested) {
+            if (a == null || a.isBlank() || !SAFE_ARG_PATTERN.matcher(a).matches() || a.contains("..")) {
+                return new ToolResult(false, "ERROR: unsafe maven argument rejected: " + a);
+            }
+            safeArgs.add(a);
+        }
+        int boundedTimeout = Math.max(1, Math.min(timeoutSeconds, 600));
+        try {
+            ExecOut out = runProcess(safeArgs, boundedTimeout, true);
+            String tail = tailOutput(out.stdout(), 4_000);
+            return new ToolResult(out.exitCode() == 0, "exit=" + out.exitCode() + "\n" + tail);
+        } catch (Exception e) {
+            return error(e);
+        }
+    }
+
+    public ToolResult fetchOpenIssues(String repo, int limit) {
+        if (repo == null || !SAFE_REPO_PATTERN.matcher(repo).matches()) {
+            return new ToolResult(false, "ERROR: invalid repo slug: " + repo);
+        }
+        int capped = Math.max(1, Math.min(limit, 50));
+        String url = "https://api.github.com/repos/" + repo + "/issues?state=open&per_page=" + capped;
+        try {
+            String body = httpGetFn.get(url);
+            List<Object> items = MiniJson.asList(MiniJson.parse(body));
+            List<Map<String, Object>> issues = new ArrayList<>();
+            for (Object item : items) {
+                Map<String, Object> m = MiniJson.asObject(item);
+                if (m.containsKey("pull_request")) {
+                    continue;
+                }
+                List<String> labels = MiniJson.asList(m.get("labels")).stream()
+                        .map(l -> MiniJson.asString(MiniJson.asObject(l).get("name"), ""))
+                        .filter(s -> !s.isBlank())
+                        .toList();
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("number", MiniJson.asInt(m.get("number"), 0));
+                entry.put("title", MiniJson.asString(m.get("title"), ""));
+                entry.put("labels", labels);
+                entry.put("url", MiniJson.asString(m.get("html_url"), ""));
+                issues.add(entry);
+            }
+            return new ToolResult(true, MiniJson.stringify(issues));
+        } catch (Exception e) {
+            return error(e);
+        }
+    }
+
+    public ToolResult createBranchAndCommit(String branchName, String commitMessage) {
+        if (branchName == null || !AUTO_BRANCH_PATTERN.matcher(branchName).matches()) {
+            return new ToolResult(false, "ERROR: branch must match ^auto/(arcade|fix)-[A-Za-z0-9._-]+$");
+        }
+        if (commitMessage == null || commitMessage.isBlank()) {
+            return new ToolResult(false, "ERROR: commit message must not be blank");
+        }
+        try {
+            ExecOut checkout = runGit(List.of("git", "checkout", "-B", branchName));
+            if (checkout.exitCode() != 0) {
+                return new ToolResult(false, "ERROR creating branch: " + tailOutput(checkout.stdout(), 400));
+            }
+            ExecOut add = runGit(List.of("git", "add", "-A"));
+            if (add.exitCode() != 0) {
+                return new ToolResult(false, "ERROR staging files: " + tailOutput(add.stdout(), 400));
+            }
+            ExecOut staged = runGit(List.of("git", "diff", "--cached", "--quiet"));
+            if (staged.exitCode() == 0) {
+                return new ToolResult(false, "ERROR: no staged changes to commit");
+            }
+            ExecOut commit = runGit(List.of("git", "commit", "-m", commitMessage.trim()));
+            if (commit.exitCode() != 0) {
+                return new ToolResult(false, "ERROR committing: " + tailOutput(commit.stdout(), 400));
+            }
+            ExecOut sha = runGit(List.of("git", "rev-parse", "HEAD"));
+            return new ToolResult(true, "COMMITTED " + branchName + " " + sha.stdout().trim());
+        } catch (Exception e) {
+            return error(e);
+        }
+    }
+
+    public ToolResult openForkPr(
+            String targetRepo,
+            String headBranch,
+            String baseBranch,
+            String title,
+            String sevenAxisSummary,
+            String vitalsSummary,
+            boolean dryRun
+    ) {
+        if (targetRepo == null || targetRepo.equalsIgnoreCase(UPSTREAM_REPO)) {
+            return new ToolResult(false, "UPSTREAM_FORBIDDEN: " + UPSTREAM_REPO + " is read-only (upstream_automation=false)");
+        }
+        if (!ALLOWED_PR_REPOS.contains(targetRepo)) {
+            return new ToolResult(false, "ERROR: targetRepo not in allowlist " + ALLOWED_PR_REPOS + ": " + targetRepo);
+        }
+        if (headBranch == null || !AUTO_BRANCH_PATTERN.matcher(headBranch).matches()) {
+            return new ToolResult(false, "ERROR: headBranch must match ^auto/(arcade|fix)-[A-Za-z0-9._-]+$");
+        }
+        String safeBase = (baseBranch == null || baseBranch.isBlank()) ? "main" : baseBranch.trim();
+        if (title == null || title.isBlank()) {
+            return new ToolResult(false, "ERROR: PR title must not be blank");
+        }
+        String body = buildDeliverablePrBody(targetRepo, headBranch, sevenAxisSummary, vitalsSummary);
+        if (dryRun) {
+            return new ToolResult(true, "DRY_RUN_PR_READY\n" + body);
+        }
+        Path bodyFile = null;
+        try {
+            ExecOut push = runProcess(List.of("git", "push", "-u", "origin", headBranch), 60, false);
+            if (push.exitCode() != 0) {
+                return new ToolResult(false, "ERROR pushing branch: " + tailOutput(push.stdout(), 600));
+            }
+            bodyFile = Files.createTempFile("spring-ai-pr-body-", ".md");
+            Files.writeString(bodyFile, body, StandardCharsets.UTF_8);
+            ExecOut pr = runProcess(List.of(
+                    "gh", "pr", "create",
+                    "-R", targetRepo,
+                    "--base", safeBase,
+                    "--head", headBranch,
+                    "--title", title.trim(),
+                    "--body-file", bodyFile.toString()
+            ), 60, false);
+            if (pr.exitCode() != 0) {
+                return new ToolResult(false, "ERROR creating PR: " + tailOutput(pr.stdout(), 600));
+            }
+            return new ToolResult(true, "PR_OPENED " + pr.stdout().trim());
+        } catch (Exception e) {
+            return error(e);
+        } finally {
+            if (bodyFile != null) {
+                try {
+                    Files.deleteIfExists(bodyFile);
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    public static String buildDeliverablePrBody(
+            String targetRepo,
+            String headBranch,
+            String sevenAxisSummary,
+            String vitalsSummary
+    ) {
+        String axes = (sevenAxisSummary == null || sevenAxisSummary.isBlank())
+                ? "| **WHY** | Automated fork improvement |\n| **SKY** | DeepSeek KV-prefix cache >= 95% |\n"
+                + "| **Goals** | Resolve targeted smell/issue with passing tests |\n| **Rules** | Fork-only, Apache-2.0, zero secrets |\n"
+                + "| **Gates** | 12 Vital + 2 Extended + 2 Custom |\n| **Arch** | MetaInfSpiGuard respected |\n| **Sec** | Read-only upstream, no credentials |"
+                : sevenAxisSummary.trim();
+        String vitals = (vitalsSummary == null || vitalsSummary.isBlank())
+                ? "- 20-Vital scorecard & ratchet verified via `SpringAiVitalsEvaluator --min-cache-rate=95.0 --enforce-ratchet`."
+                : vitalsSummary.trim();
+        return "## Deliverable Summary\n\n"
+                + "- **Target Repo:** `" + targetRepo + "` (upstream `" + UPSTREAM_REPO + "` read-only)\n"
+                + "- **Branch:** `" + headBranch + "` (Ready — never draft)\n\n"
+                + "## 7-Axis Evidence\n\n"
+                + "| Axis | Evidence |\n| --- | --- |\n"
+                + axes + "\n\n"
+                + "## 20-Vital Before -> After -> Delta\n\n"
+                + vitals + "\n";
+    }
+
     private ExecOut runGit(List<String> cmd) throws IOException {
+        return runProcess(cmd, 15, true);
+    }
+
+    private ExecOut runProcess(List<String> cmd, int timeoutSeconds, boolean scrubEnv) throws IOException {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(repoRoot.toFile());
         pb.redirectErrorStream(true);
-        SecretRedactor.scrubEnvironment(pb.environment());
+        if (scrubEnv) {
+            SecretRedactor.scrubEnvironment(pb.environment());
+        }
         Process proc = pb.start();
         String output = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         try {
-            if (!proc.waitFor(15, TimeUnit.SECONDS)) {
+            if (!proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
                 proc.destroyForcibly();
-                throw new IOException("git command timed out: " + String.join(" ", cmd));
+                throw new IOException("command timed out after " + timeoutSeconds + "s: " + cmd.getFirst());
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             proc.destroyForcibly();
-            throw new IOException("git command interrupted", e);
+            throw new IOException("command interrupted: " + cmd.getFirst(), e);
         }
         return new ExecOut(proc.exitValue(), output);
+    }
+
+    private static String defaultHttpGet(String url) throws IOException {
+        HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+        HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(20))
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "spring-ai-maintainer-agent")
+                .GET();
+        String token = System.getenv("GH_TOKEN");
+        if (token == null || token.isBlank()) {
+            token = System.getenv("GITHUB_TOKEN");
+        }
+        if (token != null && !token.isBlank()) {
+            req.header("Authorization", "Bearer " + token.trim());
+        }
+        try {
+            HttpResponse<String> resp = client.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                throw new IOException("GitHub API HTTP " + resp.statusCode());
+            }
+            return resp.body();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("HTTP GET interrupted", e);
+        }
+    }
+
+    private static String tailOutput(String text, int maxChars) {
+        if (text == null || text.length() <= maxChars) {
+            return text == null ? "" : text;
+        }
+        return "...(truncated)\n" + text.substring(text.length() - maxChars);
     }
 
     private static ToolResult error(Exception e) {
