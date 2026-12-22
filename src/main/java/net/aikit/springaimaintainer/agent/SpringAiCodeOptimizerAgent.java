@@ -109,25 +109,59 @@ public final class SpringAiCodeOptimizerAgent {
         subtreeCooldownUntil.put(moduleSubtree, now.plus(cooldownDuration));
     }
 
+    /**
+     * Canonical 1:1 tool-name and argument-key schema matching {@code CodingWorkspaceTools.dispatch}
+     * verbatim. Any change to dispatcher cases or {@code args.get(...)} keys MUST update this map.
+     */
+    public static final Map<String, List<String>> TOOL_SCHEMAS = buildToolSchemas();
+
+    private static Map<String, List<String>> buildToolSchemas() {
+        Map<String, List<String>> schemas = new LinkedHashMap<>();
+        schemas.put("list_files", List.of("dir"));
+        schemas.put("search_code", List.of("query", "dir"));
+        schemas.put("read_file", List.of("path", "start_line", "end_line"));
+        schemas.put("edit_file", List.of("path", "old_text", "new_text"));
+        schemas.put("create_file", List.of("path", "content"));
+        schemas.put("write_file", List.of("path", "content"));
+        schemas.put("delete_file", List.of("path"));
+        schemas.put("move_file", List.of("from", "to"));
+        schemas.put("revert_file", List.of("path"));
+        schemas.put("git_diff_summary", List.of());
+        schemas.put("run_build_and_test", List.of("args", "timeout_seconds"));
+        schemas.put("fetch_open_issues", List.of("repo", "limit"));
+        schemas.put("create_branch_and_commit", List.of("branch", "message"));
+        schemas.put("open_fork_pr", List.of(
+                "target_repo", "head_branch", "base_branch", "title",
+                "seven_axis_summary", "vitals_summary", "dry_run"));
+        schemas.put("graph_blast_radius", List.of("query", "k", "hops"));
+        schemas.put("graph_lookup", List.of("name", "exact"));
+        schemas.put("semantic_search", List.of("query", "k"));
+        return Map.copyOf(new LinkedHashMap<>(schemas));
+    }
+
     public static String staticSystemPrompt(OptimizerTask task) {
         Map<String, Object> spec = new LinkedHashMap<>();
         spec.put("role", "Spring AI Code Optimizer");
-        spec.put("repo", "AIKitLLC/spring-ai");
-        spec.put("upstream_read_only", "spring-projects/spring-ai");
+        spec.put("upstream_repo", "spring-projects/spring-ai");
+        spec.put("upstream_automation", false);
+        spec.put("fork_repo", "AIKitLLC/spring-ai");
+        spec.put("self_repo", "AIKitLLC/spring-ai-maintainer-agent");
+        spec.put("build_test_cmd", "./mvnw -B -ntp / mvn -B -ntp");
         spec.put("task", task.taskId());
         spec.put("module", task.moduleSubtree());
         spec.put("mandatory_turn1", task.enforceTurn1BlastRadius() ? "graph_blast_radius" : "optional");
+        spec.put("stagnation_rule", "maxStagnantAttempts=" + DEFAULT_MAX_STAGNANT_ATTEMPTS + " -> revert & rotate");
         spec.put("spi_guard", "META-INF/spring.factories, META-INF/spring/*.imports, META-INF/services/*");
-        spec.put("tools", List.of(
-                "list_files", "search_code", "read_file", "edit_file", "create_file", "write_file",
-                "delete_file", "move_file", "revert_file", "git_diff_summary",
-                "run_build_and_test", "fetch_open_issues", "create_branch_and_commit", "open_fork_pr",
-                "graph_blast_radius", "graph_lookup", "semantic_search"
-        ));
+        spec.put("diff_cap", "50f/2000L default, 100f/2000L hard");
+        spec.put("tool_schemas", TOOL_SCHEMAS);
         spec.put("response_schema", "{actions:[{tool,args}], finish:boolean, summary:string}");
         return MiniJson.stringify(spec)
-                + "\nRules: Preserve all SystemMessage blocks (#7661); preserve sessionId on empty streams (#7510); "
-                + "never exceed diff cap (50f/2000L default, 100f/2000L hard); return strictly ONE raw JSON object.";
+                + "\nRules: upstream spring-projects/spring-ai is READ-ONLY (upstream_automation=false); "
+                + "writable targets are AIKitLLC/spring-ai and AIKitLLC/spring-ai-maintainer-agent only; "
+                + "run graph_blast_radius on Turn 1 when rul-codegraph is active; "
+                + "after 3 consecutive stagnant/failing attempts, revert cleanly and rotate to the next target; "
+                + "preserve all SystemMessage blocks (#7661) and sessionId on empty streams (#7510); "
+                + "return strictly ONE raw JSON object.";
     }
 
     public static String buildTurnPrompt(

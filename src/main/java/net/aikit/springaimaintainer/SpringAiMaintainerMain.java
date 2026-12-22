@@ -92,87 +92,126 @@ public final class SpringAiMaintainerMain {
             Map<String, String> env
     ) throws Exception {
         Path normalized = workspaceDir.toAbsolutePath().normalize();
-        CodingWorkspaceTools tools = new CodingWorkspaceTools(normalized);
-        SpringAiCodeOptimizerAgent optimizer = new SpringAiCodeOptimizerAgent();
-        List<SpringAiCodeOptimizerAgent.OptimizerTask> tasks = switch (mode) {
-            case "bug-fix" -> List.of(new SpringAiCodeOptimizerAgent.OptimizerTask(
-                    "bug-fix-" + (issueNumber.isBlank() ? "7661" : issueNumber),
-                    "spring-ai-client-chat",
-                    "Diagnose and fix spring-projects/spring-ai#" + (issueNumber.isBlank() ? "7661" : issueNumber)
-                            + " inside AIKitLLC/spring-ai (upstream read-only).",
-                    12,
-                    false
-            ));
-            case "dogfood-self" -> List.of(new SpringAiCodeOptimizerAgent.OptimizerTask(
-                    "dogfood-self",
-                    "spring-ai-maintainer-agent",
-                    "Audit and improve spring-ai-maintainer-agent self-health, KV-prefix cache rate >=95%, and 20-vital ratchet.",
-                    8,
-                    false
-            ));
-            default -> List.of(
-                    new SpringAiCodeOptimizerAgent.OptimizerTask(
-                            "arcade-advisor-chat",
-                            "spring-ai-client-chat",
-                            "Inspect ToolCallingAdvisor and advisor modules for multi-SystemMessage and architectural improvements.",
-                            10,
-                            false
-                    ),
-                    new SpringAiCodeOptimizerAgent.OptimizerTask(
-                            "arcade-webflux-mcp",
-                            "mcp/transport/mcp-spring-webflux",
-                            "Inspect WebFluxSseClientTransport resilience and backoff safety.",
-                            8,
-                            false
-                    )
-            );
-        };
+        boolean hasLlmKey = !FreeLlmClient.resolveEndpoints(env).isEmpty();
+        boolean liveLlm = !dryRun && hasLlmKey;
+        String executionMode = dryRun ? "dry-run" : (hasLlmKey ? "live" : "missing-api-key");
 
-        boolean liveLlm = !dryRun && !FreeLlmClient.resolveEndpoints(env).isEmpty();
-        FreeLlmClient llmClient = liveLlm ? FreeLlmClient.fromEnv(env, Duration.ofSeconds(60)) : null;
-        SpringAiCodeOptimizerAgent.TurnModel turnModel = liveLlm
-                ? (sys, ctx) -> {
-                    try {
-                        return llmClient.complete(sys, ctx).content();
-                    } catch (Exception e) {
-                        return "{\"actions\":[],\"finish\":false,\"summary\":\"llm-error\"}";
+        RulCodegraphStdioClient codegraphClient = null;
+        String codegraphHandle = null;
+        if (liveLlm) {
+            Path bin = RulCodegraphStdioClient.defaultBinaryPath();
+            if (java.nio.file.Files.isExecutable(bin)) {
+                try {
+                    codegraphClient = RulCodegraphStdioClient.start(bin, Duration.ofSeconds(20));
+                    Map<String, Object> ingest = codegraphClient.ingestJvmGraph(normalized);
+                    codegraphHandle = MiniJson.asString(ingest.get("handle"), null);
+                } catch (Exception ignored) {
+                    if (codegraphClient != null) {
+                        codegraphClient.close();
+                        codegraphClient = null;
                     }
+                    codegraphHandle = null;
                 }
-                : (sys, ctx) -> {
-                    if (ctx.contains("git_diff_summary(true)")) {
-                        return "{\"actions\":[],\"finish\":true,\"summary\":\"dry-run deliverable plan generated for "
-                                + mode + "\"}";
+            }
+        }
+        boolean codegraphActive = codegraphClient != null && codegraphHandle != null && !codegraphHandle.isBlank();
+
+        try {
+            CodingWorkspaceTools tools = new CodingWorkspaceTools(
+                    normalized,
+                    CodingWorkspaceTools.DEFAULT_MAX_FILES,
+                    CodingWorkspaceTools.DEFAULT_MAX_LINES,
+                    codegraphClient,
+                    codegraphHandle
+            );
+            SpringAiCodeOptimizerAgent optimizer = new SpringAiCodeOptimizerAgent();
+            List<SpringAiCodeOptimizerAgent.OptimizerTask> tasks = switch (mode) {
+                case "bug-fix" -> List.of(new SpringAiCodeOptimizerAgent.OptimizerTask(
+                        "bug-fix-" + (issueNumber.isBlank() ? "7661" : issueNumber),
+                        "spring-ai-client-chat",
+                        "Diagnose and fix spring-projects/spring-ai#" + (issueNumber.isBlank() ? "7661" : issueNumber)
+                                + " inside AIKitLLC/spring-ai (upstream read-only).",
+                        12,
+                        codegraphActive
+                ));
+                case "dogfood-self" -> List.of(new SpringAiCodeOptimizerAgent.OptimizerTask(
+                        "dogfood-self",
+                        "spring-ai-maintainer-agent",
+                        "Audit and improve spring-ai-maintainer-agent self-health, KV-prefix cache rate >=95%, and 20-vital ratchet.",
+                        8,
+                        codegraphActive
+                ));
+                default -> List.of(
+                        new SpringAiCodeOptimizerAgent.OptimizerTask(
+                                "arcade-advisor-chat",
+                                "spring-ai-client-chat",
+                                "Inspect ToolCallingAdvisor and advisor modules for multi-SystemMessage and architectural improvements.",
+                                10,
+                                codegraphActive
+                        ),
+                        new SpringAiCodeOptimizerAgent.OptimizerTask(
+                                "arcade-webflux-mcp",
+                                "mcp/transport/mcp-spring-webflux",
+                                "Inspect WebFluxSseClientTransport resilience and backoff safety.",
+                                8,
+                                codegraphActive
+                        )
+                );
+            };
+
+            FreeLlmClient llmClient = liveLlm ? FreeLlmClient.fromEnv(env, Duration.ofSeconds(60)) : null;
+            String diagLabel = executionMode.equals("missing-api-key")
+                    ? "missing-api-key: DEEPSEEK_API_KEY not configured for " + mode
+                    : "dry-run deliverable plan generated for " + mode;
+            SpringAiCodeOptimizerAgent.TurnModel turnModel = liveLlm
+                    ? (sys, ctx) -> {
+                        try {
+                            return llmClient.complete(sys, ctx).content();
+                        } catch (Exception e) {
+                            return "{\"actions\":[],\"finish\":false,\"summary\":\"llm-error\"}";
+                        }
                     }
-                    return "{\"actions\":[{\"tool\":\"list_files\",\"args\":{\"dir\":\".\"}},"
-                            + "{\"tool\":\"git_diff_summary\",\"args\":{}}],\"finish\":false,\"summary\":\"inspect\"}";
-                };
+                    : (sys, ctx) -> {
+                        if (ctx.contains("git_diff_summary(true)")) {
+                            return "{\"actions\":[],\"finish\":true,\"summary\":\"" + diagLabel + "\"}";
+                        }
+                        return "{\"actions\":[{\"tool\":\"list_files\",\"args\":{\"dir\":\".\"}},"
+                                + "{\"tool\":\"git_diff_summary\",\"args\":{}}],\"finish\":false,\"summary\":\"inspect\"}";
+                    };
 
-        var batch = optimizer.runBatch(tasks, tools, turnModel, Instant.now(),
-                SpringAiCodeOptimizerAgent.DEFAULT_MAX_STAGNANT_ATTEMPTS, () -> {});
-        var scorecard = SpringAiVitalsEvaluator.evaluateWorkspace(Path.of("."));
+            var batch = optimizer.runBatch(tasks, tools, turnModel, Instant.now(),
+                    SpringAiCodeOptimizerAgent.DEFAULT_MAX_STAGNANT_ATTEMPTS, () -> {});
+            var scorecard = SpringAiVitalsEvaluator.evaluateWorkspace(Path.of("."));
 
-        Map<String, Object> report = new LinkedHashMap<>();
-        report.put("schema_version", "1.0");
-        report.put("mode", mode);
-        report.put("workspace", normalized.toString());
-        report.put("dry_run", dryRun);
-        report.put("live_llm_used", liveLlm);
-        report.put("upstream_automation", false);
-        report.put("completed_count", batch.completedCount());
-        report.put("rotated_count", batch.rotatedCount());
-        report.put("kv_prefix_cache_hit_rate_pct", scorecard.kvPrefixCacheHitRatePct());
-        report.put("composite_score", scorecard.compositeScore());
-        report.put("llm_provider", DeepSeekFlashLlmClient.readiness(env));
-        report.put("diagnoses", batch.diagnoses().stream()
-                .map(d -> Map.<String, Object>of(
-                        "task_id", d.taskId(),
-                        "module_subtree", d.moduleSubtree(),
-                        "status", d.status(),
-                        "turns_used", d.turnsUsed(),
-                        "reason", d.reason()
-                ))
-                .toList());
-        return report;
+            Map<String, Object> report = new LinkedHashMap<>();
+            report.put("schema_version", "1.0");
+            report.put("mode", mode);
+            report.put("execution_mode", executionMode);
+            report.put("workspace", normalized.toString());
+            report.put("dry_run", dryRun);
+            report.put("live_llm_used", liveLlm);
+            report.put("codegraph_active", codegraphActive);
+            report.put("upstream_automation", false);
+            report.put("completed_count", batch.completedCount());
+            report.put("rotated_count", batch.rotatedCount());
+            report.put("kv_prefix_cache_hit_rate_pct", scorecard.kvPrefixCacheHitRatePct());
+            report.put("composite_score", scorecard.compositeScore());
+            report.put("llm_provider", DeepSeekFlashLlmClient.readiness(env));
+            report.put("diagnoses", batch.diagnoses().stream()
+                    .map(d -> Map.<String, Object>of(
+                            "task_id", d.taskId(),
+                            "module_subtree", d.moduleSubtree(),
+                            "status", d.status(),
+                            "turns_used", d.turnsUsed(),
+                            "reason", d.reason()
+                    ))
+                    .toList());
+            return report;
+        } finally {
+            if (codegraphClient != null) {
+                codegraphClient.close();
+            }
+        }
     }
 
     private static void runOptimizerMode(
