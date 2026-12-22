@@ -33,10 +33,12 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Autonomous batched JSON tool-loop optimizer for {@code AIKitLLC/spring-ai}.
  * Uses an immutable static prefix, append-only history, ultra-compact 1-line dynamic turn cursor,
- * and unchanged-read deduplication ({@code [cache-ref: <path> unchanged since Turn K]}) to achieve
- * {@code >= 95%} DeepSeek KV-prefix cache hit rates across multi-turn runs.
+ * unchanged-read deduplication ({@code [cache-ref: <path> unchanged since Turn K]}), and
+ * deterministic stagnation early-stop ({@code maxStagnantAttempts=3}) with target rotation.
  */
 public final class SpringAiCodeOptimizerAgent {
+
+    public static final int DEFAULT_MAX_STAGNANT_ATTEMPTS = 3;
 
     @FunctionalInterface
     public interface TurnModel {
@@ -60,6 +62,14 @@ public final class SpringAiCodeOptimizerAgent {
             String invariant
     ) {}
 
+    public record TargetDiagnosis(
+            String taskId,
+            String moduleSubtree,
+            String status,
+            int turnsUsed,
+            String reason
+    ) {}
+
     public record OptimizationOutcome(
             String taskId,
             String status,
@@ -68,6 +78,13 @@ public final class SpringAiCodeOptimizerAgent {
             List<String> executedTools,
             String summary,
             DistilledLesson distilledLesson
+    ) {}
+
+    public record BatchOutcome(
+            List<OptimizationOutcome> outcomes,
+            List<TargetDiagnosis> diagnoses,
+            int completedCount,
+            int rotatedCount
     ) {}
 
     private record ReadCacheEntry(String sha256, int firstTurn) {}
@@ -92,10 +109,6 @@ public final class SpringAiCodeOptimizerAgent {
         subtreeCooldownUntil.put(moduleSubtree, now.plus(cooldownDuration));
     }
 
-    /**
-     * Immutable static system prompt prefix — 100% byte-identical across all turns so DeepSeek KV
-     * prefix caching hits maximally on turns 2..N.
-     */
     public static String staticSystemPrompt(OptimizerTask task) {
         Map<String, Object> spec = new LinkedHashMap<>();
         spec.put("role", "Spring AI Code Optimizer");
@@ -105,16 +118,18 @@ public final class SpringAiCodeOptimizerAgent {
         spec.put("module", task.moduleSubtree());
         spec.put("mandatory_turn1", task.enforceTurn1BlastRadius() ? "graph_blast_radius" : "optional");
         spec.put("spi_guard", "META-INF/spring.factories, META-INF/spring/*.imports, META-INF/services/*");
+        spec.put("tools", List.of(
+                "list_files", "search_code", "read_file", "edit_file", "create_file", "write_file",
+                "delete_file", "move_file", "revert_file", "git_diff_summary",
+                "run_build_and_test", "fetch_open_issues", "create_branch_and_commit", "open_fork_pr",
+                "graph_blast_radius", "graph_lookup", "semantic_search"
+        ));
         spec.put("response_schema", "{actions:[{tool,args}], finish:boolean, summary:string}");
         return MiniJson.stringify(spec)
                 + "\nRules: Preserve all SystemMessage blocks (#7661); preserve sessionId on empty streams (#7510); "
-                + "never exceed diff cap (15f/400L default, 35f/2000L hard); return strictly ONE raw JSON object.";
+                + "never exceed diff cap (50f/2000L default, 100f/2000L hard); return strictly ONE raw JSON object.";
     }
 
-    /**
-     * Builds the byte-stable turn prompt: immutable task header + immutable append-only history +
-     * ultra-compact 1-line dynamic turn cursor at the tail.
-     */
     public static String buildTurnPrompt(
             OptimizerTask task,
             int turn,
@@ -135,9 +150,6 @@ public final class SpringAiCodeOptimizerAgent {
         return sb.toString();
     }
 
-    /**
-     * Deduplicates unchanged {@code read_file} outputs against prior turns in the same task.
-     */
     public static String deduplicateReadObservation(
             String path,
             String content,
@@ -153,11 +165,54 @@ public final class SpringAiCodeOptimizerAgent {
         return content == null ? "" : content;
     }
 
+    public BatchOutcome runBatch(
+            List<OptimizerTask> tasks,
+            CodingWorkspaceTools tools,
+            TurnModel model,
+            Instant now,
+            int maxStagnantAttempts,
+            Runnable onRollback
+    ) {
+        List<OptimizationOutcome> outcomes = new ArrayList<>();
+        List<TargetDiagnosis> diagnoses = new ArrayList<>();
+        int completed = 0;
+        int rotated = 0;
+
+        for (OptimizerTask task : tasks) {
+            OptimizationOutcome outcome = run(task, tools, model, now, maxStagnantAttempts, onRollback);
+            outcomes.add(outcome);
+            diagnoses.add(new TargetDiagnosis(
+                    task.taskId(),
+                    task.moduleSubtree(),
+                    outcome.status(),
+                    outcome.turnsUsed(),
+                    outcome.summary()
+            ));
+            if ("COMPLETED".equals(outcome.status())) {
+                completed++;
+            } else {
+                rotated++;
+            }
+        }
+        return new BatchOutcome(List.copyOf(outcomes), List.copyOf(diagnoses), completed, rotated);
+    }
+
     public OptimizationOutcome run(
             OptimizerTask task,
             CodingWorkspaceTools tools,
             TurnModel model,
             Instant now
+    ) {
+        return run(task, tools, model, now, DEFAULT_MAX_STAGNANT_ATTEMPTS, () -> {});
+    }
+
+    public OptimizationOutcome run(
+            OptimizerTask task,
+            CodingWorkspaceTools tools,
+            TurnModel model,
+            Instant now,
+            int maxStagnantAttempts,
+            Runnable onRollback
     ) {
         if (isSubtreeOnCooldown(task.moduleSubtree(), now)) {
             return new OptimizationOutcome(
@@ -177,6 +232,8 @@ public final class SpringAiCodeOptimizerAgent {
         String systemPrompt = staticSystemPrompt(task);
         boolean sawBlastRadius = false;
         int editsCount = 0;
+        int stagnantStreak = 0;
+        int stagnationCap = Math.max(1, maxStagnantAttempts);
         int maxTurns = Math.max(1, Math.min(task.maxTurns(), 65));
 
         for (int turn = 1; turn <= maxTurns; turn++) {
@@ -187,6 +244,12 @@ public final class SpringAiCodeOptimizerAgent {
                 envelope = MiniJson.parseObject(extractJsonObject(raw));
             } catch (IllegalArgumentException e) {
                 history.add("T" + turn + " ERR:invalid-json");
+                stagnantStreak++;
+                if (stagnantStreak >= stagnationCap) {
+                    return stopStagnant(task, turn, sawBlastRadius, executed,
+                            "Early-stopped after " + stagnantStreak + " consecutive invalid/non-improving turns",
+                            now, onRollback);
+                }
                 continue;
             }
 
@@ -200,10 +263,17 @@ public final class SpringAiCodeOptimizerAgent {
                         .anyMatch(a -> "graph_blast_radius".equals(MiniJson.asString(a.get("tool"), "")));
                 if (!turnIncludesBlast) {
                     history.add("T1 REJECT:graph_blast_radius-required");
+                    stagnantStreak++;
+                    if (stagnantStreak >= stagnationCap) {
+                        return stopStagnant(task, turn, sawBlastRadius, executed,
+                                "Early-stopped after missing Turn-1 graph_blast_radius", now, onRollback);
+                    }
                     continue;
                 }
             }
 
+            boolean turnImproved = false;
+            boolean turnHadFailure = false;
             for (Object item : actions) {
                 Map<String, Object> action = MiniJson.asObject(item);
                 String toolName = MiniJson.asString(action.get("tool"), "");
@@ -213,10 +283,15 @@ public final class SpringAiCodeOptimizerAgent {
                 if ("graph_blast_radius".equals(toolName) && res.ok()) {
                     sawBlastRadius = true;
                 }
-                if (res.ok() && List.of("edit_file", "create_file", "delete_file", "move_file", "revert_file").contains(toolName)) {
+                if (res.ok() && List.of("edit_file", "create_file", "write_file", "delete_file", "move_file").contains(toolName)) {
                     editsCount++;
+                    turnImproved = true;
                     String p = MiniJson.asString(args.get("path"), MiniJson.asString(args.get("from"), ""));
                     readCache.remove(p);
+                } else if (res.ok() && ("run_build_and_test".equals(toolName) || "open_fork_pr".equals(toolName))) {
+                    turnImproved = true;
+                } else if (!res.ok()) {
+                    turnHadFailure = true;
                 }
                 String output = res.output();
                 if ("read_file".equals(toolName) && res.ok()) {
@@ -229,6 +304,11 @@ public final class SpringAiCodeOptimizerAgent {
             if (finishRequested) {
                 if (task.enforceTurn1BlastRadius() && tools.hasCodegraph() && !sawBlastRadius) {
                     history.add("T" + turn + " REJECT:missing-blast-radius");
+                    stagnantStreak++;
+                    if (stagnantStreak >= stagnationCap) {
+                        return stopStagnant(task, turn, sawBlastRadius, executed,
+                                "Early-stopped after repeated finish without blast radius", now, onRollback);
+                    }
                     continue;
                 }
                 DistilledLesson lesson = distillLesson(task, summary, executed);
@@ -242,9 +322,23 @@ public final class SpringAiCodeOptimizerAgent {
                         lesson
                 );
             }
+
+            if (turnImproved && !turnHadFailure) {
+                stagnantStreak = 0;
+            } else if (turnHadFailure || actions.isEmpty()) {
+                stagnantStreak++;
+                if (stagnantStreak >= stagnationCap) {
+                    return stopStagnant(task, turn, sawBlastRadius, executed,
+                            "Early-stopped after " + stagnantStreak + " consecutive stagnant/failing turns",
+                            now, onRollback);
+                }
+            }
         }
 
         recordSubtreeFailure(task.moduleSubtree(), now);
+        if (onRollback != null) {
+            onRollback.run();
+        }
         return new OptimizationOutcome(
                 task.taskId(),
                 "MAX_TURNS_EXCEEDED",
@@ -252,6 +346,30 @@ public final class SpringAiCodeOptimizerAgent {
                 sawBlastRadius,
                 List.copyOf(executed),
                 "Reached max turns without finish; subtree placed on cooldown",
+                null
+        );
+    }
+
+    private OptimizationOutcome stopStagnant(
+            OptimizerTask task,
+            int turn,
+            boolean sawBlastRadius,
+            List<String> executed,
+            String reason,
+            Instant now,
+            Runnable onRollback
+    ) {
+        recordSubtreeFailure(task.moduleSubtree(), now);
+        if (onRollback != null) {
+            onRollback.run();
+        }
+        return new OptimizationOutcome(
+                task.taskId(),
+                "STAGNATION_EARLY_STOP",
+                turn,
+                sawBlastRadius,
+                List.copyOf(executed),
+                reason,
                 null
         );
     }

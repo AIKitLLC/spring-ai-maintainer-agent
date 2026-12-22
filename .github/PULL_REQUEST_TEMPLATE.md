@@ -36,6 +36,17 @@
 | Multi-`SystemMessage` (`#7661`) | `GATE-CUSTOM-SPRINGAI-ADVISOR-SYSTEM-MESSAGES` | | | | [ ] |
 | Empty-Stream Context (`#7510`) | `GATE-CUSTOM-SPRINGAI-STREAM-CONTEXT` | | | | [ ] |
 
+## 2b. 20-Vital Summary (`V01`..`V20` — Monotonic Ratchet `>= 95%` Cache)
+
+| Metric | Before | After | Delta | Floor / Gate |
+| --- | --- | --- | --- | --- |
+| **Composite Score** | | | | `>= baseline` (`triage-state/vitals-baseline.json`) |
+| **V05 DeepSeek KV-Prefix Cache Hit %** | | | | `>= 95.0%` |
+| **V12 CI Cache Hit Rate %** | | | | `>= 95.0%` |
+| **V17 Secrets Hygiene & Env Scrub** | | | | Non-regressing (`100.0`) |
+| **V18 Upstream Read-Only Safety** | | | | Non-regressing (`100.0`) |
+| **Remaining Vitals (`V01-V04, V06-V11, V13-V16, V19-V20`)** | | | | Paste `out/vitals.md` table |
+
 ## 3. Governance Checklist
 
 - [ ] Target is `AIKitLLC/spring-ai` (or this repo); zero upstream writes to `spring-projects/spring-ai`.

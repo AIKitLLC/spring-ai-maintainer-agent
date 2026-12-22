@@ -14,7 +14,9 @@ on:
           - selfcheck
           - sync-fork
           - arcade-improve
+          - bug-fix
           - bug-fix-scaffold
+          - dogfood-self
           - self-rebuild-rerun
           - speed-loop
       issue_number:
@@ -73,7 +75,7 @@ jobs:
           fetch-depth: 1
 
       - name: Checkout target fork (AIKitLLC/spring-ai)
-        if: inputs.mode != 'selfcheck'
+        if: inputs.mode != 'selfcheck' && inputs.mode != 'dogfood-self'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: AIKitLLC/spring-ai
@@ -249,8 +251,54 @@ jobs:
           PY
               ;;
 
+            bug-fix)
+              java -cp target/classes net.aikit.springaimaintainer.SpringAiMaintainerMain \
+                --mode bug-fix \
+                --fork-dir "$PWD/target-fork" \
+                --issue "${INPUT_ISSUE_NUMBER}" \
+                --dry-run="${INPUT_DRY_RUN}" \
+                --out-json "out/bug-fix-${INPUT_ISSUE_NUMBER}.json" \
+                --out-md "out/bug-fix-${INPUT_ISSUE_NUMBER}.md"
+              java -cp target/classes net.aikit.springaimaintainer.vitals.SpringAiVitalsEvaluator \
+                --baseline=triage-state/vitals-baseline.json \
+                --out-json=out/vitals.json \
+                --out-md=out/vitals.md \
+                --min-cache-rate=95.0 \
+                --enforce-ratchet
+              cat "out/bug-fix-${INPUT_ISSUE_NUMBER}.md" out/vitals.md >> "$GITHUB_STEP_SUMMARY"
+              ;;
+
+            dogfood-self)
+              java -cp target/classes net.aikit.springaimaintainer.SpringAiMaintainerMain \
+                --mode dogfood-self \
+                --repo-root "$PWD" \
+                --dry-run="${INPUT_DRY_RUN}" \
+                --out-json out/dogfood-self.json \
+                --out-md out/dogfood-self.md
+              java -cp target/classes net.aikit.springaimaintainer.vitals.SpringAiVitalsEvaluator \
+                --baseline=triage-state/vitals-baseline.json \
+                --out-json=out/vitals.json \
+                --out-md=out/vitals.md \
+                --min-cache-rate=95.0 \
+                --enforce-ratchet
+              cat out/dogfood-self.md out/vitals.md >> "$GITHUB_STEP_SUMMARY"
+              ;;
+
             arcade-improve)
               java -cp target/classes net.aikit.springaimaintainer.SpringAiMaintainerMain --selfcheck > out/selfcheck.json
+              java -cp target/classes net.aikit.springaimaintainer.SpringAiMaintainerMain \
+                --mode arcade-improve \
+                --fork-dir "$PWD/target-fork" \
+                --dry-run="${INPUT_DRY_RUN}" \
+                --out-json out/arcade-optimizer.json \
+                --out-md out/arcade-optimizer.md
+              java -cp target/classes net.aikit.springaimaintainer.vitals.SpringAiVitalsEvaluator \
+                --baseline=triage-state/vitals-baseline.json \
+                --out-json=out/vitals.json \
+                --out-md=out/vitals.md \
+                --min-cache-rate=95.0 \
+                --enforce-ratchet
+              cat out/arcade-optimizer.md out/vitals.md >> "$GITHUB_STEP_SUMMARY"
               "$HOME/.cache/osm-arcade-venv/bin/python" - <<'PY'
           import json, os, subprocess, sys
           target = "target-fork/spring-ai-client-chat"
