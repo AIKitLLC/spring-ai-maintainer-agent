@@ -56,6 +56,7 @@ dogfood:
 rul_codegraph_mcp:
   enabled: true
   binary_path: "~/.local/bin/rulite-mcp"
+  bootstrap_script: "scripts/build-rulite-mcp.sh"
   ingest_lang: "jvm"
   receipt_path: "benchmarks/codegraph-receipt.json"
   mandatory_turn1_blast_radius: true
@@ -101,6 +102,8 @@ gates:
     max_changed_lines_per_task: 2000
     max_changed_files_hard_cap: 100
     max_changed_lines_hard_cap: 2000
+    max_stagnant_attempts: 3
+    min_cache_hit_rate_pct: 95.0
     max_sync_lag_hours: 168
     min_codegraph_calls: 2
   custom_gates:
